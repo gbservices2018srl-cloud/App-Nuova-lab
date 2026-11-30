@@ -3163,15 +3163,31 @@ async function renderChatThread(canaleId, mittenteRuolo, container){
   container.innerHTML = `
     <div style="max-height:400px;overflow-y:auto;border:1px solid var(--line);border-radius:8px;padding:14px;margin-bottom:12px;background:#fff;">
       ${(messaggi && messaggi.length) ? messaggi.map(m => `<div style="margin-bottom:10px;text-align:${m.mittente_ruolo===mittenteRuolo?'right':'left'};">
-        <div style="display:inline-block;background:${m.mittente_ruolo===mittenteRuolo?'var(--accent)':'#eef0f0'};padding:8px 12px;border-radius:10px;font-size:13px;max-width:70%;text-align:left;white-space:pre-wrap;">${escH(m.testo)}</div>
+        <div style="display:inline-block;background:${m.mittente_ruolo===mittenteRuolo?'var(--accent)':'#eef0f0'};padding:8px 12px;border-radius:10px;font-size:13px;max-width:70%;text-align:left;white-space:pre-wrap;">${m.file_nome ? fileChatHtml(m, m.mittente_ruolo===mittenteRuolo) : escH(m.testo)}</div>
         <div style="font-size:10px;color:var(--muted);margin-top:2px;">${new Date(m.created_at).toLocaleString('it-IT')}</div>
       </div>`).join('') : '<p class="empty">Nessun messaggio in questo canale.</p>'}
     </div>
     <div style="display:flex;gap:8px;">
+      <label class="btn secondary" title="Manda una foto o un PDF: si apre una volta sola" style="cursor:pointer;padding:9px 12px;">📎<input type="file" id="chat-file" accept="image/*,application/pdf" hidden></label>
       <input type="text" id="chat-input" placeholder="Scrivi un messaggio…" style="flex:1;border:1px solid var(--line);border-radius:6px;padding:9px 12px;font-family:inherit;">
       <button class="btn" id="chat-invia">Invia</button>
     </div>
+    <p style="font-size:11px;color:var(--muted);margin:6px 0 0;">📎 Foto o PDF: chi lo riceve lo apre una sola volta, poi il file viene cancellato.</p>
   `;
+  container.querySelector('#chat-file').onchange = async e => {
+    const f = e.target.files[0]; e.target.value = ''; if(!f) return;
+    if(!/^image\/|^application\/pdf$/.test(f.type)){ alert('Puoi mandare solo foto o PDF.'); return; }
+    if(f.size > 15 * 1024 * 1024){ alert('Il file è troppo grande (massimo 15 MB).'); return; }
+    const fd = new FormData(); fd.append('canale', canaleId); fd.append('file', f);
+    try { await fileChatChiama('carica', fd); renderChatThread(canaleId, mittenteRuolo, container); }
+    catch(x){ alert(x.message); }
+  };
+  container.querySelectorAll('[data-file-apri]').forEach(b => b.onclick = async () => {
+    b.disabled = true; b.textContent = 'Apro…';
+    try { const r = await fileChatChiama('apri', JSON.stringify({ id: b.dataset.fileApri }), 'application/json'); await mostraFileUnaVolta(await r.blob(), r.headers.get('Content-Type') || ''); }
+    catch(x){ alert(x.message); }
+    renderChatThread(canaleId, mittenteRuolo, container);
+  });
   const invia = async () => {
     const input = container.querySelector('#chat-input');
     const testo = input.value.trim();
@@ -3190,6 +3206,53 @@ async function renderChatThread(canaleId, mittenteRuolo, container){
   container.querySelector('#chat-input').addEventListener('keydown', e => { if(e.key === 'Enter') invia(); });
   const fondo = container.firstElementChild; if(fondo) fondo.scrollTop = fondo.scrollHeight;
   aggiornaBadgeMessaggi(window.PROFILO_CORRENTE);
+}
+
+// ---------- file in chat (foto o PDF) da aprire una sola volta ----------
+function fileChatHtml(m, mio){
+  const ic = (m.file_tipo || '').includes('pdf') ? '📄' : '🖼️', nome = escH(m.file_nome || 'file');
+  if(m.file_aperto_il) return `<span style="font-style:italic;opacity:.75;">${ic} ${nome} — aperto il ${new Date(m.file_aperto_il).toLocaleString('it-IT')}, file cancellato</span>`;
+  const kb = m.file_dim ? (m.file_dim > 1048576 ? (m.file_dim / 1048576).toFixed(1).replace('.', ',') + ' MB' : Math.max(1, Math.round(m.file_dim / 1024)) + ' KB') : '';
+  return `<span style="display:flex;align-items:center;gap:8px;"><span style="font-size:20px;">${ic}</span><span>${nome}<br><span style="font-size:11px;opacity:.75;">${kb} · si apre una volta</span></span></span>`
+    + (mio ? '<div style="font-size:11px;opacity:.75;margin-top:4px;">non ancora aperto</div>' : `<button class="btn" data-file-apri="${m.id}" style="margin-top:6px;padding:6px 10px;font-size:12px;">Apri (una volta)</button>`);
+}
+async function fileChatChiama(azione, body, tipo){
+  const { data: { session } } = await sb.auth.getSession();
+  const h = { 'Authorization': `Bearer ${session.access_token}`, 'apikey': window.NUOVALAB_CONFIG.SUPABASE_ANON_KEY };
+  if(tipo) h['Content-Type'] = tipo;
+  const r = await fetch(`${window.NUOVALAB_CONFIG.SUPABASE_URL}/functions/v1/file-chat?azione=${azione}`, { method: 'POST', headers: h, body });
+  if(!r.ok){ const d = await r.json().catch(() => ({})); throw new Error(d.error || 'Errore, riprova.'); }
+  return r;
+}
+let pdfjsPronto = null;
+function caricaPdfjs(){
+  return pdfjsPronto || (pdfjsPronto = new Promise((ok, ko) => {
+    const sc = document.createElement('script'); sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+    sc.onload = () => { window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'; ok(window.pdfjsLib); };
+    sc.onerror = () => { pdfjsPronto = null; ko(new Error('Lettore PDF non disponibile.')); };
+    document.head.appendChild(sc);
+  }));
+}
+// si guarda finché la finestra è aperta: alla chiusura non resta nulla (il file è già cancellato dall'archivio)
+async function mostraFileUnaVolta(blob, tipo){
+  const w = document.createElement('div');
+  w.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:2000;display:flex;flex-direction:column;align-items:center;padding:14px;gap:10px;';
+  w.innerHTML = `<div style="display:flex;gap:10px;align-items:center;color:#fff;font-size:13px;width:100%;max-width:900px;"><span style="flex:1;">Lo stai vedendo una sola volta: quando chiudi, il file non si può più riaprire.</span><button class="btn" id="fu-chiudi">✕ Chiudi</button></div>
+    <div id="fu-box" style="flex:1;overflow:auto;width:100%;max-width:900px;text-align:center;-webkit-user-select:none;user-select:none;"></div>`;
+  document.body.appendChild(w);
+  const box = w.querySelector('#fu-box'), url = URL.createObjectURL(blob);
+  w.addEventListener('contextmenu', e => e.preventDefault());
+  w.querySelector('#fu-chiudi').onclick = () => { URL.revokeObjectURL(url); box.innerHTML = ''; w.remove(); };
+  if(tipo.includes('pdf')){
+    try {
+      const lib = await caricaPdfjs(), pdf = await lib.getDocument({ data: await blob.arrayBuffer() }).promise;
+      for(let i = 1; i <= pdf.numPages; i++){
+        const pg = await pdf.getPage(i), vp = pg.getViewport({ scale: 1.6 }), c = document.createElement('canvas');
+        c.width = vp.width; c.height = vp.height; c.style.cssText = 'width:100%;max-width:900px;background:#fff;margin-bottom:8px;';
+        box.appendChild(c); await pg.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+      }
+    } catch(x){ box.innerHTML = `<p style="color:#fff;">${escH(x.message)}</p>`; }
+  } else box.innerHTML = `<img src="${url}" draggable="false" style="max-width:100%;max-height:calc(100vh - 90px);border-radius:6px;" alt="">`;
 }
 
 async function contaMessaggiNonLetti(profilo){
