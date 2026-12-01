@@ -29,6 +29,11 @@ Deno.serve(async (req) => {
     if (!(f instanceof File)) return err(400, "Manca il file.");
     const ext = TIPI[f.type]; if (!ext) return err(400, "Puoi mandare solo foto o PDF.");
     if (f.size > MAX) return err(400, "Il file è troppo grande (massimo 15 MB).");
+    // il contenuto deve essere davvero una foto o un PDF (non basta il tipo dichiarato dal telefono)
+    const t = new Uint8Array(await f.slice(0, 12).arrayBuffer()), asc = (a: number, b: number) => String.fromCharCode(...t.slice(a, b));
+    const vero = ext === "pdf" ? asc(0, 4) === "%PDF" : ext === "jpg" ? t[0] === 0xff && t[1] === 0xd8 && t[2] === 0xff
+      : ext === "png" ? t[0] === 0x89 && asc(1, 4) === "PNG" : ext === "webp" ? asc(0, 4) === "RIFF" && asc(8, 12) === "WEBP" : asc(4, 8) === "ftyp";
+    if (!vero) return err(400, "Il file non sembra una foto o un PDF.");
     const { data: c } = await utente.from("canali_chat").select("id").eq("id", canale).maybeSingle();
     if (!c) return err(403, "Canale non trovato.");
     const path = `${canale}/${crypto.randomUUID()}.${ext}`;
@@ -44,10 +49,12 @@ Deno.serve(async (req) => {
   }
   if (azione === "apri") {
     const { id } = await req.json().catch(() => ({}));
-    const { data: m } = await utente.from("messaggi").select("id, mittente_ruolo, file_path, file_tipo, file_nome, file_aperto_il").eq("id", String(id || "")).maybeSingle();
+    const { data: m } = await utente.from("messaggi").select("id, canale_id, mittente_ruolo, file_path, file_tipo, file_nome, file_aperto_il").eq("id", String(id || "")).maybeSingle();
     if (!m || !m.file_nome) return err(404, "File non trovato.");
     if (m.mittente_ruolo === ruolo) return err(403, "Il file lo apre solo chi lo riceve.");
     if (m.file_aperto_il || !m.file_path) return err(410, "Il file è già stato aperto ed è stato cancellato.");
+    // il file deve stare nella cartella del suo canale (così un messaggio ritoccato non apre file di altre chat)
+    if (!m.file_path.startsWith(`${m.canale_id}/`) || m.file_path.includes("..")) return err(403, "File non valido.");
     const { data: blob, error: ed } = await admin.storage.from("chat-file").download(m.file_path);
     if (ed || !blob) return err(500, "File non disponibile.");
     // solo il primo che lo apre: se nel frattempo l'ha aperto un altro, non si consegna
